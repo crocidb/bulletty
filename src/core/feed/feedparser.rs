@@ -410,9 +410,14 @@ fn parse_date(date_str: &str) -> color_eyre::Result<DateTime<Utc>> {
 }
 
 fn get_description_content(entry: &Node) -> (String, String) {
+    // Skip Media RSS elements: a <media:content> image before the post's
+    // <content:encoded> would otherwise hide the article text.
     let content = entry
         .descendants()
-        .find(|t| t.tag_name().name() == "content" || t.tag_name().name() == "encoded")
+        .find(|t| {
+            (t.tag_name().name() == "content" || t.tag_name().name() == "encoded")
+                && t.tag_name().namespace() != Some("http://search.yahoo.com/mrss/")
+        })
         .and_then(|t| t.text());
 
     let description = entry
@@ -641,6 +646,27 @@ mod tests {
 
         let feed = parse(xml, "NOURL").expect("failed to parse RSS without channel title");
         assert_eq!(feed.title, "Item 1");
+    }
+
+    #[test]
+    fn get_feed_entries_doc_skips_media_content_before_content_encoded() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Ghost blog</title>
+    <item>
+      <title>Post</title>
+      <link>https://example.com/post</link>
+      <description>Teaser</description>
+      <media:content url="https://example.com/cover.jpg" medium="image"/>
+      <content:encoded>Full article</content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+
+        let entries = get_feed_entries_doc(xml, "").expect("failed to parse RSS entries");
+        assert_eq!(entries[0].text, "Full article");
+        assert_eq!(entries[0].description, "Teaser");
     }
 
     #[test]
