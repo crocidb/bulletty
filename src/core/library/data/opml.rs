@@ -1,7 +1,7 @@
 use color_eyre::{Result, eyre};
 use roxmltree::Node;
 
-use crate::core::library::feedcategory::FeedCategory;
+use crate::core::library::{feedcategory::FeedCategory, feeditem::FeedSource};
 
 pub struct OpmlFeed {
     pub url: String,
@@ -65,9 +65,14 @@ pub fn save_opml(categories: &[FeedCategory], filename: &str) -> Result<()> {
     for category in categories.iter() {
         let mut text_feeds = String::new();
         for feed in category.feeds.iter() {
+            // Command feeds are skipped as those aren't representable in OPML.
+            let FeedSource::Url { url } = &feed.source else {
+                continue;
+            };
+
             let title = html_escape::encode_double_quoted_attribute(&feed.title);
             let description = html_escape::encode_double_quoted_attribute(&feed.description);
-            let feed_url = html_escape::encode_double_quoted_attribute(&feed.feed_url);
+            let feed_url = html_escape::encode_double_quoted_attribute(url);
 
             text_feeds.push_str(&format!("\n            <outline text=\"{}\" title=\"{}\" description=\"{}\" xmlUrl=\"{}\" type=\"rss\" />", title, title, description, feed_url));
         }

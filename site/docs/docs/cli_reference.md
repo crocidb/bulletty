@@ -28,11 +28,12 @@ bulletty list
 
 ### 💠 `add <URL> [CATEGORY]`
 
-Adds a new RSS/Atom feed. Provide the feed URL and, optionally, a category name. If no category is specified, the feed is added to **General**.
+Adds a new RSS/Atom feed. Provide the feed URL and, optionally, a category name. If no category is specified, the feed is added to **General**. You may also pass the `--command` argument. In that case, the value you pass for the feed URL is instead interpreted as a shell command, which is run and is expected to print RSS data to stdout. This is useful if you want to write an adapter script for some site that has no RSS feed. `{library}` in the command string will be replaced with the path to your library. That way, you can easily run scripts you place in your library directory.
 
 ```
 bulletty add https://example.com/feed.xml
 bulletty add https://example.com/feed.xml "Tech News"
+bulletty add --command "{library}/my_fetch.sh news" "Tech News"
 ```
 
 ### 💠 `update`

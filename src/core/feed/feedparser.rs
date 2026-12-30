@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::core::{
     feed::{feedentry::FeedEntry, feedutils, html},
-    library::feeditem::FeedItem,
+    library::feeditem::{FeedItem, FeedSource},
 };
 
 const FALLBACK_TITLE_LEN: usize = 50;
@@ -47,54 +47,77 @@ fn response_validators(headers: &HeaderMap) -> (Option<String>, Option<String>) 
     (etag, last_modified)
 }
 
-pub fn get_feed_with_data(url: &str) -> color_eyre::Result<(FeedItem, String)> {
-    let client = BlockingClient::builder()
-        .user_agent(format!("bulletty/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
+pub fn get_feed_with_data(
+    library_dir: &str,
+    source: &FeedSource,
+) -> color_eyre::Result<(FeedItem, String)> {
+    match source {
+        FeedSource::Url { url } => {
+            let client = BlockingClient::builder()
+                .user_agent(format!("bulletty/{}", env!("CARGO_PKG_VERSION")))
+                .build()?;
 
-    let parsed_url = Url::parse(url)?;
+            let parsed_url = Url::parse(&url)?;
 
-    let response = client
-        .get(parsed_url.clone())
-        .send()
-        .map_err(|err| eyre!("Could not request feed URL \"{url}\": {err}"))?;
+            let response = client
+                .get(parsed_url.clone())
+                .send()
+                .map_err(|err| eyre!("Could not request feed URL \"{url}\": {err}"))?;
 
-    if !response.status().is_success() {
-        return Err(eyre!(
-            "Request to \"{}\" returned status code {:?}",
-            url,
-            response.status()
-        ));
-    }
-
-    let (etag, last_modified) = response_validators(response.headers());
-    let body = response.text()?.trim().to_string();
-
-    // If the response is HTML try to follow metadata feed links
-    if html::is_html(&body) {
-        let link_parser = match html::LinkParser::new(&body, &parsed_url) {
-            Ok(p) => p,
-            Err(html::ParseError::TooLarge) => {
-                bail!("HTML page at \"{}\" is too large to parse", url);
+            if !response.status().is_success() {
+                return Err(eyre!(
+                    "Request to \"{}\" returned status code {:?}",
+                    url,
+                    response.status()
+                ));
             }
-        };
 
-        return link_parser
-            .into_iter()
-            .take(3)
-            .find_map(|feed_url| get_feed_with_data(&feed_url).ok())
-            .ok_or_else(|| eyre!("No embedded RSS/Atom feed links found at \"{url}\""));
+            let (etag, last_modified) = response_validators(response.headers());
+            let body = response.text()?.trim().to_string();
+
+            // If the response is HTML try to follow metadata feed links
+            if html::is_html(&body) {
+                let link_parser = match html::LinkParser::new(&body, &parsed_url) {
+                    Ok(p) => p,
+                    Err(html::ParseError::TooLarge) => {
+                        bail!("HTML page at \"{}\" is too large to parse", url);
+                    }
+                };
+
+                return link_parser
+                    .into_iter()
+                    .take(3)
+                    .find_map(|feed_url| {
+                        get_feed_with_data(library_dir, &FeedSource::Url { url: feed_url }).ok()
+                    })
+                    .ok_or_else(|| eyre!("No embedded RSS/Atom feed links found at \"{url}\""));
+            }
+
+            let mut feed = parse(&body, source.clone())?;
+            feed.etag = etag;
+            feed.last_modified = last_modified;
+
+            Ok((feed, body))
+        }
+        FeedSource::Command { cmd } => {
+            let cmd = process_command_feed_placeholders(library_dir, &cmd);
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()?;
+            if !output.status.success() {
+                bail!("Command \"{}\" failed with status {}", cmd, output.status);
+            }
+
+            let output_str = String::from_utf8(output.stdout)?;
+            let feed = parse(&output_str, source.clone())?;
+            Ok((feed, output_str))
+        }
     }
-
-    let mut feed = parse(&body, url)?;
-    feed.etag = etag;
-    feed.last_modified = last_modified;
-
-    Ok((feed, body))
 }
 
-pub fn get_feed(url: &str) -> color_eyre::Result<FeedItem> {
-    let (feeditem, _) = get_feed_with_data(url)?;
+pub fn get_feed(library_dir: &str, source: &FeedSource) -> color_eyre::Result<FeedItem> {
+    let (feeditem, _) = get_feed_with_data(library_dir, source)?;
     Ok(feeditem)
 }
 
@@ -121,7 +144,7 @@ fn extract_title(node: &Node) -> String {
     feedutils::normalize_and_truncate(&description, FALLBACK_TITLE_LEN)
 }
 
-fn parse(doc: &str, feed_url: &str) -> color_eyre::Result<FeedItem> {
+fn parse(doc: &str, source: FeedSource) -> color_eyre::Result<FeedItem> {
     let mut feed = FeedItem::default();
 
     let doc = roxmltree::Document::parse(doc)?;
@@ -146,10 +169,13 @@ fn parse(doc: &str, feed_url: &str) -> color_eyre::Result<FeedItem> {
                 t.text()
             }
         })
-        .unwrap_or(feed_url)
+        .unwrap_or_else(|| match &source {
+            FeedSource::Url { url } => url,
+            FeedSource::Command { .. } => "",
+        })
         .to_string();
 
-    feed.feed_url = feed_url.to_string();
+    feed.source = source;
 
     if let Some(author_tag) = feed_tag
         .descendants()
@@ -175,42 +201,70 @@ fn parse(doc: &str, feed_url: &str) -> color_eyre::Result<FeedItem> {
     Ok(feed)
 }
 
-pub async fn get_feed_entries(client: &Client, feed: &FeedItem) -> color_eyre::Result<FeedFetch> {
-    let mut request = client.get(&feed.feed_url);
+pub async fn get_feed_entries(
+    client: &Client,
+    library_dir: &str,
+    feed: &FeedItem,
+) -> color_eyre::Result<FeedFetch> {
+    match &feed.source {
+        FeedSource::Url { url } => {
+            let mut request = client.get(url);
 
-    if let Some(etag) = &feed.etag {
-        request = request.header(IF_NONE_MATCH, etag);
+            if let Some(etag) = &feed.etag {
+                request = request.header(IF_NONE_MATCH, etag);
+            }
+            if let Some(last_modified) = &feed.last_modified {
+                request = request.header(IF_MODIFIED_SINCE, last_modified);
+            }
+
+            let response = request.send().await?;
+            let status = response.status();
+            let (etag, last_modified) = response_validators(response.headers());
+
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(FeedFetch::NotModified {
+                    etag: etag.or_else(|| feed.etag.clone()),
+                    last_modified: last_modified.or_else(|| feed.last_modified.clone()),
+                });
+            }
+
+            if !status.is_success() {
+                return Err(eyre!(
+                    "Request to \"{}\" returned status code {:?}",
+                    url,
+                    status
+                ));
+            }
+
+            let body = response.text().await?.trim().to_string();
+            let entries = get_feed_entries_doc(&body, &feed.author)?;
+            Ok(FeedFetch::Modified {
+                entries,
+                etag,
+                last_modified,
+            })
+        }
+        FeedSource::Command { cmd } => {
+            let cmd = process_command_feed_placeholders(library_dir, &cmd);
+            let output = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+                .await?;
+            if !output.status.success() {
+                bail!("Command \"{}\" failed with status {}", cmd, output.status);
+            }
+
+            let output_str = String::from_utf8(output.stdout)?;
+
+            let entries = get_feed_entries_doc(&output_str, &feed.author)?;
+            Ok(FeedFetch::Modified {
+                entries,
+                etag: None,
+                last_modified: None,
+            })
+        }
     }
-    if let Some(last_modified) = &feed.last_modified {
-        request = request.header(IF_MODIFIED_SINCE, last_modified);
-    }
-
-    let response = request.send().await?;
-    let status = response.status();
-    let (etag, last_modified) = response_validators(response.headers());
-
-    if status == StatusCode::NOT_MODIFIED {
-        return Ok(FeedFetch::NotModified {
-            etag: etag.or_else(|| feed.etag.clone()),
-            last_modified: last_modified.or_else(|| feed.last_modified.clone()),
-        });
-    }
-
-    if !status.is_success() {
-        return Err(eyre!(
-            "Request to \"{}\" returned status code {:?}",
-            feed.feed_url,
-            status
-        ));
-    }
-
-    let body = response.text().await?.trim().to_string();
-    let entries = get_feed_entries_doc(&body, &feed.author)?;
-    Ok(FeedFetch::Modified {
-        entries,
-        etag,
-        last_modified,
-    })
 }
 
 pub fn get_feed_entries_doc(
@@ -465,6 +519,10 @@ fn strip_markdown_tags(input: &str) -> String {
     result
 }
 
+fn process_command_feed_placeholders(library_dir: &str, command: &str) -> String {
+    command.replace("{library}", library_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -546,7 +604,13 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse RSS 2.0");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse RSS 2.0");
         assert_eq!(feed.title, "Example RSS");
         assert_eq!(feed.description, "RSS description");
         assert_eq!(feed.url, "https://example.com/");
@@ -567,7 +631,13 @@ mod tests {
   <updated>2003-12-13T18:30:02Z</updated>
 </feed>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse Atom");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse Atom");
         assert_eq!(feed.title, "Example Atom");
         assert_eq!(feed.description, "Atom description");
         assert_eq!(feed.url, "https://example.org/");
@@ -585,10 +655,21 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse RSS without link");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse RSS without link");
         assert_eq!(feed.title, "No Link RSS");
         assert_eq!(feed.description, "No link here");
-        assert_eq!(feed.url, "NOURL");
+        assert_eq!(
+            feed.source,
+            FeedSource::Url {
+                url: "NOURL".to_string()
+            }
+        );
         assert!(feed.author.contains("Carol"));
     }
 
@@ -602,7 +683,13 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse RSS without author");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse RSS without author");
         assert_eq!(feed.title, "No Author RSS");
         assert_eq!(feed.description, "No author here");
         assert_eq!(feed.author, "No Author RSS");
@@ -621,7 +708,13 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse RSS without channel title");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse RSS without channel title");
         assert_eq!(feed.title, "Public posts from @selfcare@hachyderm.io");
         assert_eq!(feed.slug, "public-posts-from-selfcare-hachyderm-io");
     }
@@ -639,7 +732,13 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let feed = parse(xml, "NOURL").expect("failed to parse RSS without channel title");
+        let feed = parse(
+            xml,
+            FeedSource::Url {
+                url: "NOURL".to_string(),
+            },
+        )
+        .expect("failed to parse RSS without channel title");
         assert_eq!(feed.title, "Item 1");
     }
 
@@ -725,7 +824,9 @@ mod tests {
 
         let client = Client::new();
         let feed = FeedItem {
-            feed_url: format!("http://{address}"),
+            source: FeedSource::Url {
+                url: format!("http://{address}"),
+            },
             author: "Example Author".to_string(),
             ..Default::default()
         };
@@ -733,7 +834,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let entries = match runtime.block_on(get_feed_entries(&client, &feed)).unwrap() {
+        let entries = match runtime
+            .block_on(get_feed_entries(&client, "NOLIB", &feed))
+            .unwrap()
+        {
             FeedFetch::Modified { entries, .. } => entries,
             FeedFetch::NotModified { .. } => panic!("expected modified feed"),
         };
