@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use color_eyre::eyre::eyre;
+use color_eyre::eyre::{bail, eyre};
 use fuzzt::algorithms::normalized_levenshtein;
 use tracing::error;
 
@@ -18,6 +18,8 @@ use crate::{
 
 #[cfg(test)]
 use tempfile::TempDir;
+
+use super::feeditem::FeedSource;
 
 pub struct FeedLibrary {
     pub feedcategories: Vec<FeedCategory>,
@@ -67,12 +69,15 @@ impl FeedLibrary {
         )
     }
 
-    pub fn add_feed_from_url(
+    pub fn add_feed_from_source(
         &mut self,
-        url: &str,
+        source: &FeedSource,
         category: &Option<String>,
     ) -> color_eyre::Result<FeedItem> {
-        let (mut feed, text) = feed::feedparser::get_feed_with_data(url)?;
+        let Some(library_dir) = self.data.path.to_str() else {
+            bail!("Data directory is not UTF-8");
+        };
+        let (mut feed, text) = feed::feedparser::get_feed_with_data(library_dir, source)?;
 
         feed.category = category
             .clone()
@@ -222,8 +227,8 @@ impl FeedLibrary {
             for feed in category.feeds.iter() {
                 let slug_score = normalized_levenshtein(&feed.slug, ident);
                 let title_score = normalized_levenshtein(&feed.title, ident);
-                let url_score = normalized_levenshtein(&feed.feed_url, ident);
-                let max_score = slug_score.max(title_score).max(url_score);
+                let source_score = normalized_levenshtein(feed.source.inner_str(), ident);
+                let max_score = slug_score.max(title_score).max(source_score);
 
                 if max_score > 0.6 {
                     matching_vec.push(feed);
@@ -304,7 +309,9 @@ mod tests {
         let feed1 = crate::core::library::feeditem::FeedItem {
             title: "My Test Feed".to_string(),
             slug: "my-test-feed".to_string(),
-            feed_url: "https://mytestfeed/rss".to_string(),
+            source: crate::core::library::feeditem::FeedSource::Url {
+                url: "https://mytestfeed/rss".to_string(),
+            },
             category: "testing".to_string(),
             ..Default::default()
         };
@@ -312,7 +319,9 @@ mod tests {
         let feed2 = crate::core::library::feeditem::FeedItem {
             title: "New sports feed".to_string(),
             slug: "new-sports-feed".to_string(),
-            feed_url: "https://sportsfeed/rss".to_string(),
+            source: crate::core::library::feeditem::FeedSource::Url {
+                url: "https://sportsfeed/rss".to_string(),
+            },
             category: "sports".to_string(),
             ..Default::default()
         };
@@ -320,7 +329,9 @@ mod tests {
         let feed3 = crate::core::library::feeditem::FeedItem {
             title: "TechCrunch".to_string(),
             slug: "techcrunch".to_string(),
-            feed_url: "https://techcrunch/feed".to_string(),
+            source: crate::core::library::feeditem::FeedSource::Url {
+                url: "https://techcrunch/feed".to_string(),
+            },
             category: "tech".to_string(),
             ..Default::default()
         };
@@ -372,7 +383,12 @@ mod tests {
             1,
             "Should find exactly one match for the url"
         );
-        assert_eq!(matches[0].feed_url, "https://techcrunch/feed");
+        assert_eq!(
+            matches[0].source,
+            crate::core::library::feedlibrary::FeedSource::Url {
+                url: "https://techcrunch/feed".to_string()
+            }
+        );
     }
 
     #[test]
@@ -391,7 +407,9 @@ mod tests {
         let feed1 = crate::core::library::feeditem::FeedItem {
             title: "TechCrunch".to_string(),
             slug: "techcrunch".to_string(),
-            feed_url: "https://techcrunch/feed".to_string(),
+            source: crate::core::library::feeditem::FeedSource::Url {
+                url: "https://techcrunch/feed".to_string(),
+            },
             category: "General".to_string(),
             ..Default::default()
         };
@@ -399,7 +417,9 @@ mod tests {
         let feed2 = crate::core::library::feeditem::FeedItem {
             title: "TechCrunch".to_string(),
             slug: "techcrunch".to_string(),
-            feed_url: "https://techcrunch/feed".to_string(),
+            source: crate::core::library::feeditem::FeedSource::Url {
+                url: "https://techcrunch/feed".to_string(),
+            },
             category: "tech".to_string(),
             ..Default::default()
         };

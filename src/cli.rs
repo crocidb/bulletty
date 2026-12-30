@@ -7,7 +7,7 @@ use tracing::{error, info};
 use crate::core::config::Config;
 use crate::core::config::ConfigStore;
 use crate::core::library::data::opml;
-use crate::core::library::feeditem::FeedItem;
+use crate::core::library::feeditem::{FeedItem, FeedSource};
 use crate::core::library::feedlibrary::FeedLibrary;
 use crate::core::library::updater::{FeedUpdateStatus, update_feeds};
 use crate::dirs::Directories;
@@ -34,6 +34,11 @@ pub enum Commands {
         #[arg()]
         /// The category to add under, if none is passed, it will be added to General
         category: Option<String>,
+        #[arg(short, long)]
+        /// If passed, the given URL will instead be interpreted as a shell command, the
+        /// output of which will be interpreted as RSS feed data. Useful if you're using a script as
+        /// an adapter for a page that doesn't natively offer RSS feeds.
+        command: bool,
     },
     /// Update all feeds
     Update,
@@ -84,7 +89,11 @@ pub fn run_main_cli(
 
     match &cli.command {
         Some(Commands::List) => command_list(&cli, &config.datapath),
-        Some(Commands::Add { url, category }) => command_add(&cli, url, category, &config.datapath),
+        Some(Commands::Add {
+            url,
+            category,
+            command,
+        }) => command_add(&cli, url, category, &config.datapath, *command),
         Some(Commands::Update) => {
             command_update(&cli, &config.datapath, config.parallel_feed_updates)
         }
@@ -116,9 +125,19 @@ fn command_add(
     url: &str,
     category: &Option<String>,
     data_dir: &Path,
+    command: bool,
 ) -> color_eyre::Result<()> {
     let mut library = FeedLibrary::new(data_dir);
-    match library.add_feed_from_url(url, category) {
+    let source = if command {
+        FeedSource::Command {
+            cmd: url.to_string(),
+        }
+    } else {
+        FeedSource::Url {
+            url: url.to_string(),
+        }
+    };
+    match library.add_feed_from_source(&source, category) {
         Ok(feed) => {
             info!("Feed added: {}", feed.title);
             println!("Feed added: {}", feed.title);
@@ -355,7 +374,7 @@ fn command_import(_cli: &Cli, opml_file: &str, data_dir: &Path) -> color_eyre::R
     let opml_feeds = opml::get_opml_feeds(opml_file)?;
 
     for feed in opml_feeds {
-        match library.add_feed_from_url(&feed.url, &feed.category) {
+        match library.add_feed_from_source(&FeedSource::Url { url: feed.url }, &feed.category) {
             Ok(feed) => {
                 info!("Feed added: {}", feed.title);
                 println!("Feed added: {}", feed.title);

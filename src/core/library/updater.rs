@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use color_eyre::eyre::bail;
 use reqwest::Client;
 use tokio::task::JoinSet;
 use tracing::{error, info};
@@ -86,11 +87,16 @@ pub async fn update_feeds(
         .timeout(REQUEST_TIMEOUT)
         .build()?;
     let data = LibraryData::new(data_dir);
+    let Some(data_dir) = data_dir.to_str() else {
+        bail!("Data directory is not UTF-8");
+    };
+    let data_dir = data_dir.to_string();
     let mut tasks = JoinSet::new();
     let fetch = |feed: FeedItem| {
         let client = client.clone();
+        let data_dir = data_dir.clone();
         async move {
-            let result = feedparser::get_feed_entries(&client, &feed).await;
+            let result = feedparser::get_feed_entries(&client, &data_dir, &feed).await;
             (feed, result)
         }
     };
